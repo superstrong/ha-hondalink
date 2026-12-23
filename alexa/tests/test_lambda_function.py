@@ -254,9 +254,12 @@ class SkillTest(unittest.TestCase):
                 self.assertEqual(self.paths().count(LOGIN), 2)
 
     def test_rejected_login(self):
-        self.server.replies[LOGIN] = [reply({"request_status": "failure"})]
-        self.assertIn("didn't accept the login", self.text(self.ask(LAUNCH)))
-        self.assertEqual(self.paths().count(LOGIN), 1)
+        for refusal in (reply({"request_status": "failure"}), reply({"error_code": "HIDAS20009"}, status=400)):
+            with self.subTest(refusal=refusal):
+                self.server.calls.clear()
+                self.server.replies[LOGIN] = [refusal]
+                self.assertIn("didn't accept the login", self.text(self.ask(LAUNCH)))
+                self.assertEqual(self.paths().count(LOGIN), 1)
 
     def test_refused_and_failed_commands(self):
         failure = {"status": "FAILURE", "responseBody": {"errorMessage": "no"}}

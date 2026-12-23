@@ -314,7 +314,8 @@ def _send(method: str, url: str, headers: dict[str, str], body: bytes | None, de
     finally:
         connection.close()
 
-    if response.status in (401, 403):
+    # A wrong password comes back as HTTP 400 with this error code.
+    if response.status in (401, 403) or b"HIDAS20009" in text:
         raise HondaAuthError(f"HTTP {response.status} from {path}{_error_details(text)}")
     if LIMIT_MESSAGE.encode() in text:
         raise HondaLimitError(f"HTTP {response.status} from {path}{_error_details(text)}")
