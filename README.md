@@ -70,6 +70,10 @@ The config flow asks for:
 
 If auto-discovery returns no vehicles, enter the VIN manually.
 
+## Alexa without Home Assistant
+
+The [`alexa`](alexa/README.md) folder holds a personal Alexa skill that starts and stops the engine directly through HondaLink.
+
 ## API Flow
 
 The integration currently follows this sequence:

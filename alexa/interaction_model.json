@@ -1,0 +1,64 @@
+{
+  "interactionModel": {
+    "languageModel": {
+      "invocationName": "my pilot",
+      "intents": [
+        {
+          "name": "StartEngineIntent",
+          "slots": [],
+          "samples": [
+            "start",
+            "start up",
+            "start the car",
+            "start my car",
+            "start the engine",
+            "start my engine",
+            "start it",
+            "start itself",
+            "warm up",
+            "warm up the car",
+            "turn on",
+            "turn on the car",
+            "turn on the engine"
+          ]
+        },
+        {
+          "name": "StopEngineIntent",
+          "slots": [],
+          "samples": [
+            "stop the car",
+            "stop my car",
+            "stop the engine",
+            "stop my engine",
+            "shut off",
+            "shut off the car",
+            "shut off the engine",
+            "turn off",
+            "turn off the car",
+            "turn off the engine"
+          ]
+        },
+        {
+          "name": "CodeIntent",
+          "slots": [
+            {
+              "name": "code",
+              "type": "AMAZON.FOUR_DIGIT_NUMBER"
+            }
+          ],
+          "samples": [
+            "{code}",
+            "the code is {code}",
+            "my code is {code}"
+          ]
+        },
+        { "name": "AMAZON.HelpIntent", "samples": [] },
+        { "name": "AMAZON.StopIntent", "samples": [] },
+        { "name": "AMAZON.CancelIntent", "samples": [] },
+        { "name": "AMAZON.FallbackIntent", "samples": [] },
+        { "name": "AMAZON.NavigateHomeIntent", "samples": [] }
+      ],
+      "types": []
+    }
+  }
+}

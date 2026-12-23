@@ -1,0 +1,344 @@
+"""Personal Alexa skill that starts and stops a Honda through HondaLink.
+
+Runs as one AWS Lambda function with no third-party packages, so this file can be
+pasted straight into the Lambda console. The request flow and app constants mirror
+api.py and const.py in the Home Assistant integration.
+
+Run `python3 lambda_function.py --check` on a computer to test the login and list
+the account's vehicles. It never sends a command to the car.
+"""
+
+from __future__ import annotations
+
+import getpass
+import hmac
+import json
+import logging
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+CLIENT_ID = "HondaLinkAndroidApp0074"
+CLIENT_SECRET = "rETFrZcLyUycsSblksCP"
+DEVICE_DESCRIPTION = "Android"
+APP_USER_AGENT = "HondaLink/5.0.51 (Android)"
+IDENTITY_BASE = "https://identity.services.honda.com"
+API_BASE = "https://wsc.hondaweb.com"
+HONDALINK_BUSINESS_ID = "HONDALINK CONNECT"
+HONDALINK_SYSTEM_ID = "com.honda.hondalink.cv_android"
+HONDA_HEADER_VERSION = "1.0"
+
+# Alexa gives a skill 8 seconds to answer, but the car can take a minute to respond.
+# So the skill answers once Honda has accepted the request, and only reports the
+# car's own result if it arrives in time.
+ANSWER_WITHIN_SECONDS = 7.0
+POLL_INTERVAL_SECONDS = 1.0
+
+_LOGGER = logging.getLogger(__name__)
+_LOGGER.setLevel(logging.INFO)
+
+
+class HondaError(Exception):
+    """Honda refused the request or could not be reached. The car was not started."""
+
+
+class HondaAuthError(HondaError):
+    """Honda rejected the login or the access token."""
+
+
+class HondaUnknownOutcome(HondaError):
+    """A command was sent, but no answer came back, so it may or may not run."""
+
+
+class HondaTimeout(HondaError):
+    """No answer arrived in time."""
+
+
+class HondaClient:
+    def __init__(self, email: str, password: str, pin: str = "", vin: str = "") -> None:
+        self.email = email
+        self.password = password
+        self.pin = pin
+        self.vin = vin
+        self.client_reg_key = ""
+        self.access_token = ""
+        self.expires_at = 0.0
+        self.hidas_ident = ""
+        self.country = "US"
+        self.language = "en"
+        self.device_id = str(uuid.uuid4())
+        self.session_id = str(uuid.uuid4())
+
+    def login(self, deadline: float) -> None:
+        if not self.client_reg_key:
+            data = self._identity(
+                "/hidas/rs/client/register",
+                {"client_id": CLIENT_ID, "client_secret": CLIENT_SECRET},
+                deadline,
+            )
+            key = (data.get("clientregistrationkey") or {}).get("client_reg_key")
+            if not key:
+                raise HondaError("Honda did not register the app client")
+            self.client_reg_key = key
+
+        data = self._identity(
+            "/hidas/rs/token/generate",
+            {
+                "username": self.email,
+                "password": self.password,
+                "description": DEVICE_DESCRIPTION,
+                "client_reg_key": self.client_reg_key,
+            },
+            deadline,
+        )
+        token = data.get("token") or {}
+        if data.get("request_status") != "success" or not token.get("access_token"):
+            raise HondaAuthError("Honda rejected the login")
+
+        user = data.get("user") or {}
+        self.access_token = token["access_token"]
+        self.expires_at = time.time() + max(int(token.get("expires_in") or 0) - 300, 60)
+        self.country = user.get("country_code") or self.country
+        self.language = user.get("language_code") or self.language
+        self.hidas_ident = user.get("hidas_ident") or self.hidas_ident
+
+    def vehicles(self, deadline: float) -> list[dict[str, Any]]:
+        return self._api("GET", "/REST/NGT/MyVehicle/1.0", None, deadline).get("vehicleInfo") or []
+
+    def engine(self, command: str, deadline: float) -> bool:
+        """Send an engine command. True if the car confirmed it, False if it is still pending."""
+        body = {"device": self.vin, "pin": self.pin, "extend": False}
+        try:
+            data = self._api("POST", f"/REST/NGT/CIG/eng/async/{command}", body, deadline)
+        except HondaTimeout as err:
+            raise HondaUnknownOutcome("Honda did not answer the command in time") from err
+
+        response = data.get("responseBody") or {}
+        if _status(data) not in ("success", "in_progress", ""):
+            raise HondaError(f"Honda refused the command: {response.get('errorMessage') or _status(data)}")
+
+        request_id = response.get("cigServiceRequestId")
+        while request_id and time.monotonic() + POLL_INTERVAL_SECONDS < deadline:
+            time.sleep(POLL_INTERVAL_SECONDS)
+            try:
+                result = self._api("GET", f"/REST/NGT/CIG/eng/results/{request_id}", None, deadline)
+            except HondaError as err:
+                # The command is already accepted, so a failed status check says nothing about the car.
+                _LOGGER.warning("Status check failed: %s", err)
+                return False
+            status = _status(result)
+            if status in ("success", "completed", "complete", "ok"):
+                return True
+            if status in ("failure", "failed", "error"):
+                message = (result.get("responseBody") or {}).get("errorMessage") or status
+                raise HondaError(f"The car did not carry out the command: {message}")
+        return False
+
+    def _identity(self, path: str, form: dict[str, str], deadline: float) -> dict[str, Any]:
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": APP_USER_AGENT,
+        }
+        return _send("POST", IDENTITY_BASE + path, headers, urllib.parse.urlencode(form).encode(), deadline)
+
+    def _api(self, method: str, path: str, body: dict[str, Any] | None, deadline: float) -> dict[str, Any]:
+        if not self.access_token or self.expires_at <= time.time():
+            try:
+                self.login(deadline)
+            except HondaTimeout as err:
+                # Nothing has reached the car yet, so this must not look like an unanswered command.
+                raise HondaError("Honda's sign-in did not answer in time") from err
+
+        payload = json.dumps(body).encode() if body is not None else None
+        try:
+            data = _send(method, API_BASE + path, self._headers(), payload, deadline)
+            expired = str((data.get("Header") or {}).get("ErrorCode") or "") == "401"
+        except HondaAuthError:
+            expired = True
+        if not expired:
+            return data
+
+        # Honda turned the token away without acting on the request, so one resend is safe.
+        self.access_token = ""
+        try:
+            self.login(deadline)
+        except HondaTimeout as err:
+            raise HondaError("Honda's sign-in did not answer in time") from err
+        return _send(method, API_BASE + path, self._headers(), payload, deadline)
+
+    def _headers(self) -> dict[str, str]:
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        headers = {
+            "Authorization": f"Bearer {self.access_token}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "User-Agent": APP_USER_AGENT,
+            "hondaHeaderType.version": HONDA_HEADER_VERSION,
+            "hondaHeaderType.messageId": str(uuid.uuid4()),
+            "hondaHeaderType.siteId": self.client_reg_key,
+            "hondaHeaderType.businessId": HONDALINK_BUSINESS_ID,
+            "hondaHeaderType.systemId": HONDALINK_SYSTEM_ID,
+            "hondaHeaderType.collectedTimestamp": now,
+            "hondaHeaderType.clientType": "Mobile",
+            "hondaHeaderType.deviceID": self.device_id,
+            "hondaHeaderType.sessionID": self.session_id,
+            "hondaHeaderType.country_code": self.country,
+            "hondaHeaderType.language_code": self.language,
+        }
+        if self.hidas_ident:
+            headers["hondaHeaderType.userId"] = self.hidas_ident
+            headers["hondaHeaderType.hidasId"] = self.hidas_ident
+        return headers
+
+
+def _status(data: dict[str, Any]) -> str:
+    response = data.get("responseBody") or {}
+    value = data.get("status") or response.get("status") or response.get("commandStatus")
+    return str(value or "").strip().lower()
+
+
+def _send(method: str, url: str, headers: dict[str, str], body: bytes | None, deadline: float) -> dict[str, Any]:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.1:
+        raise HondaError("Ran out of time before contacting Honda")
+
+    path = urllib.parse.urlsplit(url).path
+    request = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=remaining) as response:
+            text = response.read()
+    except urllib.error.HTTPError as err:
+        if err.code in (401, 403):
+            raise HondaAuthError(f"HTTP {err.code} from {path}") from err
+        raise HondaError(f"HTTP {err.code} from {path}") from err
+    except urllib.error.URLError as err:
+        if isinstance(err.reason, TimeoutError):
+            raise HondaTimeout(f"No answer from {path}") from err
+        raise HondaError(f"Could not reach Honda: {err.reason}") from err
+    except (TimeoutError, ConnectionError) as err:
+        raise HondaTimeout(f"No answer from {path}") from err
+
+    try:
+        data = json.loads(text) if text else {}
+    except ValueError as err:
+        raise HondaError(f"Unreadable answer from {path}") from err
+    return data if isinstance(data, dict) else {}
+
+
+# Lambda keeps this between requests for a while, which saves signing in every time.
+_client: HondaClient | None = None
+
+
+def _get_client() -> HondaClient:
+    global _client
+    if _client is None:
+        _client = HondaClient(
+            os.environ["HONDA_EMAIL"],
+            os.environ["HONDA_PASSWORD"],
+            os.environ["HONDA_PIN"],
+            os.environ["HONDA_VIN"].strip().upper(),
+        )
+    return _client
+
+
+def _say(text: str, *, listen: bool = False, attributes: dict[str, Any] | None = None) -> dict[str, Any]:
+    response: dict[str, Any] = {
+        "outputSpeech": {"type": "PlainText", "text": text},
+        "shouldEndSession": not listen,
+    }
+    if listen:
+        response["reprompt"] = {"outputSpeech": {"type": "PlainText", "text": text}}
+    return {"version": "1.0", "sessionAttributes": attributes or {}, "response": response}
+
+
+def _run_engine(command: str, deadline: float) -> dict[str, Any]:
+    starting = command == "srt"
+    try:
+        confirmed = _get_client().engine(command, deadline)
+    except KeyError as err:
+        _LOGGER.error("Missing Lambda environment variable: %s", err)
+        return _say("The skill isn't set up yet. A Lambda environment variable is missing.")
+    except HondaUnknownOutcome as err:
+        _LOGGER.warning("%s", err)
+        return _say("I sent the request, but Honda didn't answer. Check the car or the HondaLink app before trying again.")
+    except HondaAuthError as err:
+        _LOGGER.error("%s", err)
+        return _say("Honda didn't accept the login. Check that you can still sign in to the HondaLink app.")
+    except HondaError as err:
+        _LOGGER.error("%s", err)
+        return _say(f"Sorry, the car didn't {'start' if starting else 'stop'}. Honda couldn't complete the request.")
+
+    if confirmed:
+        return _say("Your Pilot is running." if starting else "Your Pilot is off.")
+    return _say(
+        f"Honda has the request to {'start' if starting else 'stop'} your Pilot. It can take up to a minute."
+    )
+
+
+def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
+    deadline = time.monotonic() + ANSWER_WITHIN_SECONDS
+    request = event.get("request") or {}
+    kind = request.get("type")
+    intent = request.get("intent") or {}
+    name = intent.get("name") if kind == "IntentRequest" else None
+    voice_code = os.environ.get("VOICE_CODE", "").strip()
+
+    # "Alexa, start my pilot" reaches the skill as a plain launch, so a launch starts the car.
+    if kind == "LaunchRequest" or name == "StartEngineIntent":
+        if voice_code:
+            return _say("What's the code?", listen=True, attributes={"awaiting_code": True})
+        return _run_engine("srt", deadline)
+
+    if name == "CodeIntent":
+        asked = ((event.get("session") or {}).get("attributes") or {}).get("awaiting_code")
+        spoken = str(((intent.get("slots") or {}).get("code") or {}).get("value") or "")
+        if not (asked and voice_code):
+            return _say("Say, start the car, first.", listen=True)
+        if not hmac.compare_digest(spoken.encode(), voice_code.encode()):
+            return _say("That's not the right code.")
+        return _run_engine("srt", deadline)
+
+    if name == "StopEngineIntent":
+        return _run_engine("sop", deadline)
+
+    if name in ("AMAZON.HelpIntent", "AMAZON.FallbackIntent"):
+        return _say("You can say, start the car, or, turn off the car. Which would you like?", listen=True)
+
+    if name in ("AMAZON.StopIntent", "AMAZON.CancelIntent", "AMAZON.NavigateHomeIntent"):
+        return _say("Okay.")
+
+    # SessionEndedRequest and anything unrecognized must not touch the car.
+    return {"version": "1.0", "response": {}}
+
+
+def _check() -> int:
+    email = os.environ.get("HONDA_EMAIL") or input("HondaLink email: ").strip()
+    password = os.environ.get("HONDA_PASSWORD") or getpass.getpass("HondaLink password: ")
+    client = HondaClient(email, password)
+    try:
+        vehicles = client.vehicles(time.monotonic() + 30)
+    except HondaError as err:
+        print(f"Failed: {err}")
+        return 1
+    print("Login works. Vehicles on this account:")
+    for vehicle in vehicles:
+        label = " ".join(
+            str(vehicle[key]) for key in ("ModelYear", "ModelGroupNameFriendly", "ModelTrimTypeCode") if vehicle.get(key)
+        )
+        print(f"  {vehicle.get('VIN')}  {label}")
+    if not vehicles:
+        print("  none returned; copy the VIN from the HondaLink app instead")
+    return 0
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] != ["--check"]:
+        sys.exit("Usage: python3 lambda_function.py --check")
+    sys.exit(_check())
