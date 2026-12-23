@@ -177,11 +177,42 @@ class SkillTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("ErrorCode=0000-00-1001; ErrorMessage=bad [hidden] [hidden] [hidden]", output)
 
-        self.server.replies[latest] = [reply({}, status=500)]
+        self.server.replies[latest] = [
+            reply({"status": "Pending 1234", "responseBody": {"1HGCM82633A004352": "a@b.com", "note": "p&ss"}})
+        ]
         code, more = self.check()
         self.assertEqual(code, 1)
+        self.assertIn("fields={status: str, responseBody: {[hidden]: str, note: str}}", more)
         for private in ("1HGCM82633A004352", "a@b.com", "1234", "token-1", "p&ss"):
             self.assertNotIn(private, output + more)
+
+    def limited(self):
+        return reply({"Fault": {"Code": "Sender", "ErrorDescription": skill.LIMIT_MESSAGE}}, status=500)
+
+    def test_request_limit(self):
+        self.server.replies[START] = [self.limited()]
+        self.assertIn("limiting requests", self.text(self.ask(LAUNCH)))
+        self.assertEqual(self.paths().count(START), 1)
+
+        self.server.calls.clear()
+        self.server.replies["/REST/NGT/MyVehicle/1.0"] = [self.limited(), reply({"vehicleInfo": [{"VIN": "TESTVIN"}]})]
+        self.server.replies["/REST/NGT/CIG/dbd/latest/TESTVIN"] = [reply({"status": "Success"})]
+        with mock.patch.object(skill, "LIMIT_WAIT_SECONDS", 0):
+            code, output = self.check()
+        self.assertEqual(code, 0)
+        self.assertIn("Vehicle list works", output)
+        self.assertNotIn("TESTVIN", output)
+
+    def test_unclear_answer_is_not_called_accepted(self):
+        self.server.replies[START] = [reply({})]
+        self.assertIn("Check the car", self.text(self.ask(LAUNCH)))
+
+    def test_start_from_the_computer_needs_confirmation(self):
+        for typed, sent in (("no", 0), ("START", 1)):
+            with mock.patch("builtins.input", return_value=typed), contextlib.redirect_stdout(io.StringIO()) as output:
+                skill._start()
+            self.assertEqual(self.paths().count(START), sent)
+        self.assertIn("The car confirmed it started.", output.getvalue())
 
     def test_launch_starts_the_car(self):
         self.assertEqual(self.text(self.ask(LAUNCH)), "Your Pilot is running.")

@@ -5,7 +5,8 @@ pasted straight into the Lambda console. The request flow and app constants mirr
 api.py and const.py in the Home Assistant integration.
 
 Run `python3 lambda_function.py --check` on a computer to test the login, list
-the account's vehicles, and read the last status Honda holds. It never sends a command to the car.
+the account's vehicles, and read the last status Honda holds. It never sends a command
+to the car. `--start` asks first, then starts the real car.
 """
 
 from __future__ import annotations
@@ -41,6 +42,23 @@ HONDA_HEADER_VERSION = "1.0"
 ANSWER_WITHIN_SECONDS = 7.0
 POLL_INTERVAL_SECONDS = 1.0
 
+# Honda's gateway words its request limit this way.
+LIMIT_MESSAGE = "Rejected by SLM Monitor"
+LIMIT_WAIT_SECONDS = 65
+
+FAILED_STATUSES = {
+    "failure",
+    "failed",
+    "error",
+    "service_not_available",
+    "service_not_excecuted",  # Honda's spelling
+    "service_missing_permission",
+    "service_disabled",
+    "service_version_update_required",
+    "maximum_start_requests_exceeded",
+    "too_many_requests",
+}
+
 _LOGGER = logging.getLogger(__name__)
 _LOGGER.setLevel(logging.INFO)
 
@@ -51,6 +69,10 @@ class HondaError(Exception):
 
 class HondaAuthError(HondaError):
     """Honda rejected the login or the access token."""
+
+
+class HondaLimitError(HondaError):
+    """Honda's gateway turned the request away because of a request limit."""
 
 
 class HondaUnknownOutcome(HondaError):
@@ -117,7 +139,7 @@ class HondaClient:
         body = {"fromDate": "", "toDate": ""}
         data = self._api("POST", f"/REST/NGT/CIG/dbd/latest/{self.vin}", body, deadline)
         if _status(data) != "success":
-            raise HondaError(f"Honda refused the request{_error_details(json.dumps(data).encode())}")
+            raise HondaError(f"unexpected answer: {_outline(data)}")
 
     def engine(self, command: str, deadline: float) -> bool:
         """Send an engine command. True if the car confirmed it, False if it is still pending."""
@@ -128,10 +150,12 @@ class HondaClient:
             raise HondaUnknownOutcome("Honda did not answer the command in time") from err
 
         response = data.get("responseBody") or {}
-        if _status(data) not in ("success", "in_progress", ""):
-            raise HondaError(f"Honda refused the command: {_hide_private(str(response.get('errorMessage') or _status(data)))}")
-
         request_id = response.get("cigServiceRequestId")
+        if _status(data) in FAILED_STATUSES:
+            raise HondaError(f"Honda refused the command: {_hide_private(str(response.get('errorMessage') or _status(data)))}")
+        if not request_id and _status(data) != "success":
+            raise HondaUnknownOutcome(f"Honda's answer to the command was unclear: {_outline(data)}")
+
         while request_id and time.monotonic() + POLL_INTERVAL_SECONDS < deadline:
             time.sleep(POLL_INTERVAL_SECONDS)
             try:
@@ -143,7 +167,7 @@ class HondaClient:
             status = _status(result)
             if status in ("success", "completed", "complete", "ok"):
                 return True
-            if status in ("failure", "failed", "error"):
+            if status in FAILED_STATUSES:
                 message = (result.get("responseBody") or {}).get("errorMessage") or status
                 raise HondaError(f"The car did not carry out the command: {_hide_private(str(message))}")
         return False
@@ -244,13 +268,31 @@ def _error_details(text: bytes) -> str:
     return f" ({'; '.join(found[:6])})" if found else " (no error code in the answer)"
 
 
+def _outline(data: dict[str, Any]) -> str:
+    """Describe an answer by its status and field names, never by its values."""
+
+    def names(value: Any, depth: int) -> str:
+        if isinstance(value, dict):
+            if not value or depth == 0:
+                return "{...}" if value else "{}"
+            fields = (f"{_hide_private(str(key))}: {names(item, depth - 1)}" for key, item in list(value.items())[:15])
+            return "{" + ", ".join(fields) + "}"
+        if isinstance(value, list):
+            return f"[{len(value)} items]"
+        return "empty" if value in (None, "") else type(value).__name__
+
+    if not data:
+        return "nothing in the answer"
+    return f"status={_hide_private(_status(data)) or 'missing'}, fields={names(data, 3)}"
+
+
 def _send(method: str, url: str, headers: dict[str, str], body: bytes | None, deadline: float) -> dict[str, Any]:
     remaining = deadline - time.monotonic()
     if remaining <= 0.1:
         raise HondaError("Ran out of time before contacting Honda")
 
-    # http.client sends header names exactly as written. urllib.request rewrites them
-    # ("Hondaheadertype.Siteid"), which also merges the two timestamp headers into one.
+    # http.client sends header names exactly as written, as the app does. urllib.request
+    # rewrites them, which also merges the two timestamp headers into one.
     parts = urllib.parse.urlsplit(url)
     connect = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
     connection = connect(parts.netloc, timeout=remaining)
@@ -274,6 +316,8 @@ def _send(method: str, url: str, headers: dict[str, str], body: bytes | None, de
 
     if response.status in (401, 403):
         raise HondaAuthError(f"HTTP {response.status} from {path}{_error_details(text)}")
+    if LIMIT_MESSAGE.encode() in text:
+        raise HondaLimitError(f"HTTP {response.status} from {path}{_error_details(text)}")
     if response.status >= 400:
         raise HondaError(f"HTTP {response.status} from {path}{_error_details(text)}")
 
@@ -323,6 +367,9 @@ def _run_engine(command: str, deadline: float) -> dict[str, Any]:
     except HondaAuthError as err:
         _LOGGER.error("%s", err)
         return _say("Honda didn't accept the login. Check that you can still sign in to the HondaLink app.")
+    except HondaLimitError as err:
+        _LOGGER.error("%s", err)
+        return _say("Honda is limiting requests right now, so nothing was sent to the car. Try again in a minute.")
     except HondaError as err:
         _LOGGER.error("%s", err)
         return _say(f"Sorry, the car didn't {'start' if starting else 'stop'}. Honda couldn't complete the request.")
@@ -370,7 +417,17 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     return {"version": "1.0", "response": {}}
 
 
-def _check() -> int:
+def _after_limit(call: Any) -> Any:
+    """Run a read-only call, waiting once if Honda reports its request limit."""
+    try:
+        return call(time.monotonic() + 30)
+    except HondaLimitError:
+        print(f"Honda reported a request limit. Trying once more in {LIMIT_WAIT_SECONDS} seconds...")
+        time.sleep(LIMIT_WAIT_SECONDS)
+        return call(time.monotonic() + 30)
+
+
+def _sign_in() -> HondaClient | None:
     email = os.environ.get("HONDA_EMAIL") or input("HondaLink email: ").strip()
     password = os.environ.get("HONDA_PASSWORD") or getpass.getpass("HondaLink password: ")
     client = HondaClient(email, password)
@@ -378,28 +435,33 @@ def _check() -> int:
         client.login(time.monotonic() + 30)
     except HondaError as err:
         print(f"Login failed: {err}")
-        return 1
+        return None
     print("Login works.")
+    return client
+
+
+def _ask_vin() -> str:
+    vin = os.environ.get("HONDA_VIN") or getpass.getpass("VIN, from the HondaLink app (hidden as you type): ")
+    return vin.strip().upper()
+
+
+def _check() -> int:
+    client = _sign_in()
+    if client is None:
+        return 1
 
     vehicles = []
     try:
-        vehicles = client.vehicles(time.monotonic() + 30)
+        vehicles = _after_limit(client.vehicles)
+        print(f"Vehicle list works. Vehicles on this account: {len(vehicles)}")
     except HondaError as err:
         print(f"Vehicle list failed: {err}")
-    for vehicle in vehicles:
-        label = " ".join(
-            str(vehicle[key]) for key in ("ModelYear", "ModelGroupNameFriendly", "ModelTrimTypeCode") if vehicle.get(key)
-        )
-        print(f"Vehicle: {vehicle.get('VIN')}  {label}")
 
     # The skill needs only the VIN, not the list, so a failed list does not settle it.
-    client.vin = os.environ.get("HONDA_VIN", "").strip().upper()
-    if not client.vin and len(vehicles) == 1:
-        client.vin = str(vehicles[0].get("VIN") or "")
-    if not client.vin:
-        client.vin = input("VIN, from the HondaLink app: ").strip().upper()
+    client.vin = str(vehicles[0].get("VIN") or "") if len(vehicles) == 1 else ""
+    client.vin = client.vin or _ask_vin()
     try:
-        client.latest_status(time.monotonic() + 30)
+        _after_limit(client.latest_status)
     except HondaError as err:
         print(f"Reading the car's last known status failed: {err}")
         return 1
@@ -407,7 +469,31 @@ def _check() -> int:
     return 0
 
 
+def _start() -> int:
+    print("This starts the real car. Park it outdoors, never in a garage.")
+    if input("Type START to go on: ").strip() != "START":
+        print("Nothing sent.")
+        return 1
+    client = _sign_in()
+    if client is None:
+        return 1
+    client.vin = _ask_vin()
+    client.pin = os.environ.get("HONDA_PIN") or getpass.getpass("HondaLink remote PIN: ").strip()
+    try:
+        confirmed = client.engine("srt", time.monotonic() + 75)
+    except HondaUnknownOutcome as err:
+        print(f"Unclear, so check the car: {err}")
+        return 1
+    except HondaError as err:
+        print(f"Start failed: {err}")
+        return 1
+    print("The car confirmed it started." if confirmed else "Honda accepted the request. Check the car.")
+    return 0
+
+
 if __name__ == "__main__":
-    if sys.argv[1:] != ["--check"]:
-        sys.exit("Usage: python3 lambda_function.py --check")
-    sys.exit(_check())
+    if sys.argv[1:] == ["--check"]:
+        sys.exit(_check())
+    if sys.argv[1:] == ["--start"]:
+        sys.exit(_start())
+    sys.exit("Usage: python3 lambda_function.py --check | --start")

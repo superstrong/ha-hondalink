@@ -10,13 +10,13 @@ A personal Alexa skill that calls HondaLink directly. It does not need Home Assi
 ## Before you start
 
 1. Start the car from the HondaLink app. If that fails, this skill will fail too. Honda lists HondaLink subscription services on the 2025 Pilot Touring, Elite, and Black Edition, not on the Sport, EX-L, or TrailSport. The Remote plan or trial must be active.
-2. Check that this login flow works for your account. This signs in, lists your vehicles, and reads the last status Honda holds. It sends nothing to the car. If Honda refuses, it prints Honda's error code without private details, but a successful list does show your VIN.
+2. Check that this login flow works for your account. This signs in, lists your vehicles, and reads the last status Honda holds. It sends nothing to the car. If Honda refuses, it prints Honda's error code and the names of the fields in its answer, without private details. `--start` in place of `--check` asks for confirmation, then starts the real car.
 
    ```shell
    python3 alexa/lambda_function.py --check
    ```
 
-   Keep the VIN it prints.
+   Get the VIN from the HondaLink app. The skill needs it later.
 
 ## Set up
 
