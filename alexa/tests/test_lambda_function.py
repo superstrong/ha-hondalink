@@ -3,7 +3,9 @@
 Run with: python3 -m unittest discover -s alexa/tests
 """
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import threading
@@ -36,7 +38,7 @@ class FakeHonda(BaseHTTPRequestHandler):
     def _handle(self):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length).decode()
-        self.server.calls.append((self.path, body, dict(self.headers)))
+        self.server.calls.append((self.path, body, dict(self.headers.items())))
         queue = self.server.replies[self.path]
         status, payload, delay = queue.pop(0) if len(queue) > 1 else queue[0]
         time.sleep(delay)
@@ -137,6 +139,49 @@ class SkillTest(unittest.TestCase):
         self.assertEqual(calls[START][1]["Authorization"], "Bearer token-1")
         self.assertEqual(parse_qs(calls[LOGIN][0])["username"], ["a+b@example.com"])
         self.assertEqual(parse_qs(calls[LOGIN][0])["password"], ["p&ss"])
+
+    def test_header_names_reach_honda_as_the_app_writes_them(self):
+        self.ask(LAUNCH)
+        headers = next(headers for path, _, headers in self.server.calls if path == START)
+        expected = {
+            "hondaHeaderType." + name
+            for name in (
+                "version", "messageId", "siteId", "businessId", "systemId", "collectedTimestamp",
+                "collectedTimeStamp", "clientType", "deviceID", "sessionID", "country_code",
+                "language_code", "userId", "hidasId",
+            )
+        }
+        self.assertEqual({name for name in headers if name.lower().startswith("honda")}, expected)
+
+    def check(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = skill._check()
+        self.assertFalse([path for path in self.paths() if "/eng/" in path])
+        return code, output.getvalue()
+
+    def test_check_reports_a_failed_list_and_still_tries_the_car(self):
+        os.environ["HONDA_VIN"] = "1HGCM82633A004352"
+        self.server.replies["/REST/NGT/MyVehicle/1.0"] = [
+            reply(
+                {
+                    "Header": {"ErrorCode": "0000-00-1001", "ErrorMessage": "bad 1HGCM82633A004352 a@b.com 1234"},
+                    "access_token": "token-1",
+                },
+                status=500,
+            )
+        ]
+        latest = "/REST/NGT/CIG/dbd/latest/1HGCM82633A004352"
+        self.server.replies[latest] = [reply({"status": "SUCCESS"})]
+        code, output = self.check()
+        self.assertEqual(code, 0)
+        self.assertIn("ErrorCode=0000-00-1001; ErrorMessage=bad [hidden] [hidden] [hidden]", output)
+
+        self.server.replies[latest] = [reply({}, status=500)]
+        code, more = self.check()
+        self.assertEqual(code, 1)
+        for private in ("1HGCM82633A004352", "a@b.com", "1234", "token-1", "p&ss"):
+            self.assertNotIn(private, output + more)
 
     def test_launch_starts_the_car(self):
         self.assertEqual(self.text(self.ask(LAUNCH)), "Your Pilot is running.")

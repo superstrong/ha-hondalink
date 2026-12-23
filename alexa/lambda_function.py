@@ -4,22 +4,23 @@ Runs as one AWS Lambda function with no third-party packages, so this file can b
 pasted straight into the Lambda console. The request flow and app constants mirror
 api.py and const.py in the Home Assistant integration.
 
-Run `python3 lambda_function.py --check` on a computer to test the login and list
-the account's vehicles. It never sends a command to the car.
+Run `python3 lambda_function.py --check` on a computer to test the login, list
+the account's vehicles, and read the last status Honda holds. It never sends a command to the car.
 """
 
 from __future__ import annotations
 
 import getpass
 import hmac
+import http.client
 import json
 import logging
 import os
+import re
+import ssl
 import sys
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -111,6 +112,13 @@ class HondaClient:
     def vehicles(self, deadline: float) -> list[dict[str, Any]]:
         return self._api("GET", "/REST/NGT/MyVehicle/1.0", None, deadline).get("vehicleInfo") or []
 
+    def latest_status(self, deadline: float) -> None:
+        """Read the status Honda already holds. This does not contact the car."""
+        body = {"fromDate": "", "toDate": ""}
+        data = self._api("POST", f"/REST/NGT/CIG/dbd/latest/{self.vin}", body, deadline)
+        if _status(data) != "success":
+            raise HondaError(f"Honda refused the request{_error_details(json.dumps(data).encode())}")
+
     def engine(self, command: str, deadline: float) -> bool:
         """Send an engine command. True if the car confirmed it, False if it is still pending."""
         body = {"device": self.vin, "pin": self.pin, "extend": False}
@@ -121,7 +129,7 @@ class HondaClient:
 
         response = data.get("responseBody") or {}
         if _status(data) not in ("success", "in_progress", ""):
-            raise HondaError(f"Honda refused the command: {response.get('errorMessage') or _status(data)}")
+            raise HondaError(f"Honda refused the command: {_hide_private(str(response.get('errorMessage') or _status(data)))}")
 
         request_id = response.get("cigServiceRequestId")
         while request_id and time.monotonic() + POLL_INTERVAL_SECONDS < deadline:
@@ -137,7 +145,7 @@ class HondaClient:
                 return True
             if status in ("failure", "failed", "error"):
                 message = (result.get("responseBody") or {}).get("errorMessage") or status
-                raise HondaError(f"The car did not carry out the command: {message}")
+                raise HondaError(f"The car did not carry out the command: {_hide_private(str(message))}")
         return False
 
     def _identity(self, path: str, form: dict[str, str], deadline: float) -> dict[str, Any]:
@@ -186,6 +194,7 @@ class HondaClient:
             "hondaHeaderType.businessId": HONDALINK_BUSINESS_ID,
             "hondaHeaderType.systemId": HONDALINK_SYSTEM_ID,
             "hondaHeaderType.collectedTimestamp": now,
+            "hondaHeaderType.collectedTimeStamp": now,
             "hondaHeaderType.clientType": "Mobile",
             "hondaHeaderType.deviceID": self.device_id,
             "hondaHeaderType.sessionID": self.session_id,
@@ -204,26 +213,69 @@ def _status(data: dict[str, Any]) -> str:
     return str(value or "").strip().lower()
 
 
+def _hide_private(text: str) -> str:
+    """Remove emails, VINs, long IDs and tokens, and digit runs that could be a PIN or phone number."""
+    text = re.sub(r"\S+@\S+", "[hidden]", text)
+    text = re.sub(r"\b(?=\w*\d)[A-Za-z0-9]{17,}\b", "[hidden]", text)
+    return re.sub(r"(?<![\w-])\d{4,}(?![\w-])", "[hidden]", text)
+
+
+def _error_details(text: bytes) -> str:
+    """Pull Honda's error code and message out of an error answer, and nothing else."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return " (no JSON in the answer)" if text else " (empty answer)"
+
+    found: list[str] = []
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if isinstance(item, (dict, list)):
+                    walk(item)
+                elif item and re.fullmatch(r"(error|fault|status)?_?(code|message|string|description)", key, re.I):
+                    found.append(f"{key}={_hide_private(str(item))[:200]}")
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    walk(data)
+    return f" ({'; '.join(found[:6])})" if found else " (no error code in the answer)"
+
+
 def _send(method: str, url: str, headers: dict[str, str], body: bytes | None, deadline: float) -> dict[str, Any]:
     remaining = deadline - time.monotonic()
     if remaining <= 0.1:
         raise HondaError("Ran out of time before contacting Honda")
 
-    path = urllib.parse.urlsplit(url).path
-    request = urllib.request.Request(url, data=body, headers=headers, method=method)
+    # http.client sends header names exactly as written. urllib.request rewrites them
+    # ("Hondaheadertype.Siteid"), which also merges the two timestamp headers into one.
+    parts = urllib.parse.urlsplit(url)
+    connect = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+    connection = connect(parts.netloc, timeout=remaining)
+    path = _hide_private(parts.path)
     try:
-        with urllib.request.urlopen(request, timeout=remaining) as response:
+        try:
+            connection.connect()
+        except OSError as err:
+            hint = ""
+            if isinstance(err, ssl.SSLCertVerificationError):
+                hint = " (Python cannot verify certificates on this computer)"
+            raise HondaError(f"Could not reach Honda: {type(err).__name__}{hint}") from err
+        try:
+            connection.request(method, parts.path, body=body, headers=headers)
+            response = connection.getresponse()
             text = response.read()
-    except urllib.error.HTTPError as err:
-        if err.code in (401, 403):
-            raise HondaAuthError(f"HTTP {err.code} from {path}") from err
-        raise HondaError(f"HTTP {err.code} from {path}") from err
-    except urllib.error.URLError as err:
-        if isinstance(err.reason, TimeoutError):
+        except (OSError, http.client.HTTPException) as err:
             raise HondaTimeout(f"No answer from {path}") from err
-        raise HondaError(f"Could not reach Honda: {err.reason}") from err
-    except (TimeoutError, ConnectionError) as err:
-        raise HondaTimeout(f"No answer from {path}") from err
+    finally:
+        connection.close()
+
+    if response.status in (401, 403):
+        raise HondaAuthError(f"HTTP {response.status} from {path}{_error_details(text)}")
+    if response.status >= 400:
+        raise HondaError(f"HTTP {response.status} from {path}{_error_details(text)}")
 
     try:
         data = json.loads(text) if text else {}
@@ -323,18 +375,35 @@ def _check() -> int:
     password = os.environ.get("HONDA_PASSWORD") or getpass.getpass("HondaLink password: ")
     client = HondaClient(email, password)
     try:
+        client.login(time.monotonic() + 30)
+    except HondaError as err:
+        print(f"Login failed: {err}")
+        return 1
+    print("Login works.")
+
+    vehicles = []
+    try:
         vehicles = client.vehicles(time.monotonic() + 30)
     except HondaError as err:
-        print(f"Failed: {err}")
-        return 1
-    print("Login works. Vehicles on this account:")
+        print(f"Vehicle list failed: {err}")
     for vehicle in vehicles:
         label = " ".join(
             str(vehicle[key]) for key in ("ModelYear", "ModelGroupNameFriendly", "ModelTrimTypeCode") if vehicle.get(key)
         )
-        print(f"  {vehicle.get('VIN')}  {label}")
-    if not vehicles:
-        print("  none returned; copy the VIN from the HondaLink app instead")
+        print(f"Vehicle: {vehicle.get('VIN')}  {label}")
+
+    # The skill needs only the VIN, not the list, so a failed list does not settle it.
+    client.vin = os.environ.get("HONDA_VIN", "").strip().upper()
+    if not client.vin and len(vehicles) == 1:
+        client.vin = str(vehicles[0].get("VIN") or "")
+    if not client.vin:
+        client.vin = input("VIN, from the HondaLink app: ").strip().upper()
+    try:
+        client.latest_status(time.monotonic() + 30)
+    except HondaError as err:
+        print(f"Reading the car's last known status failed: {err}")
+        return 1
+    print("Honda returned the car's last known status. This account and VIN work.")
     return 0
 
 
